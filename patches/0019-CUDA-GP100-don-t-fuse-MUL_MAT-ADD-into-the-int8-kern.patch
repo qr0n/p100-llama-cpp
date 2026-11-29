@@ -1,0 +1,35 @@
+From d4da4e410d11c689917b2b64cf666b825c7b8666 Mon Sep 17 00:00:00 2001
+From: Roby84 <40497270+Roby84@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:33:34 +0100
+Subject: [PATCH 19/19] CUDA: GP100: don't fuse MUL_MAT + ADD into the int8 kernel
+
+0007 opens the Pascal gate in ggml_cuda_should_fuse_mul_mat_vec_q for the
+fp16 kernel's SWIGLU fusion, but the same predicate also drives the
+MUL_MAT + ADD fusion. gp100_mmvq takes no bias, so those matmuls fell
+back to the int8 mul_mat_vec_q (63 per token on Llama-3.1-8B). Skip that
+fusion on GP100, as upstream does on Pascal.
+
+Llama-3.1-8B Q4_K_M, one P100, tg128: 68.7 -> 78.9 tok/s.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d315c71..228d47a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4436,7 +4436,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+             break;
+         }
+ 
+-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
++        // GP100: the fp16 kernel takes no bias, so a fused ADD would fall back to the int8 kernel (as upstream, don't fuse)
++        if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL && ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+             fused_mul_mat_vec = true;
+             fused_node_count  = 2;
+-- 
+2.53.0
+

@@ -13,7 +13,7 @@ This repo ships a ready-to-build llama.cpp with every patch already applied:
     # two P100s: tensor split is where patches 0003/0004 apply
     llama.cpp/build/bin/llama-server -m model.gguf -ngl 99 -sm tensor
 
-`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0018`, nothing else;
+`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0019`, nothing else;
 `tools/verify-source.sh` re-derives it from upstream and diffs to prove that. It is
 the exact source running on the machine these numbers came from.
 
@@ -205,6 +205,12 @@ Patch `0018` is prefill for gated delta-net models. A 2048-token prefill launche
 one. **pp2048 and pp8192 +3.8%**, real 4-11k-token prompts +3.4-3.7%, MTP decode
 +1.2%, output bit-identical. `GP100_GDN_CPW=1` restores the stock launch. It also
 gives Q3_K output-sized matrices 8 rows per warp, the rule Q6_K already had.
+
+Patch `0019` is a fix to `0007`. Opening the Pascal fusion gate for the SWIGLU
+fusion also let `MUL_MAT + ADD` fuse, and `gp100_mmvq` takes no bias, so those
+matmuls ran on the int8 kernel. **Llama-3.1-8B Q4_K_M, one card, tg128 68.7 ->
+78.9 tok/s** (200 W cap), prompt processing unchanged, perplexity 8.3808 ->
+8.3754. No change with `-sm tensor` on two cards, or on Qwen3.8-27B.
 
 `0001` and `0002` are 61 added lines across two files: one architecture-neutral,
 the other guarded to GP100 and byte-identical SASS on every other card. `0003` and

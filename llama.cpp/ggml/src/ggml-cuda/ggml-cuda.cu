@@ -1785,7 +1785,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     return use_mul_mat_vec_f;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor,
+                                                const ggml_tensor * dst_fused = nullptr,
+                                                const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -1799,8 +1801,12 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     // fusion is not universally faster on Pascal
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (cc == GGML_CUDA_CC_PASCAL && tensor->op == GGML_OP_MUL_MAT && ggml_cuda_gp100_mmvq_fusable_type(src0->type)) {
-        // GP100 has its own fp16 kernel that computes gate, up and the GLU in one pass (mmvq-gp100.cu)
+    if (cc == GGML_CUDA_CC_PASCAL) {
+        // GP100: only fuse when the fp16 MMVQ kernel handles this exact fusion (otherwise it falls back to int8)
+        if (tensor->op != GGML_OP_MUL_MAT || !dst_fused || !fusion ||
+            !ggml_cuda_gp100_mmvq_supported(cc, src0, src1, tensor->src[2], dst_fused, fusion)) {
+            return false;
+        }
     } else if (cc <= GGML_CUDA_CC_PASCAL) {
         return false;
     }
@@ -4279,11 +4285,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
-                ggml_cuda_mm_fusion_args_host fusion_data{};
-                fusion_data.gate   = gate->src[0];
-                fusion_data.glu_op = ggml_get_glu_op(glu);
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.gate   = gate->src[0];
+            fusion_data.glu_op = ggml_get_glu_op(glu);
 
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, glu, &fusion_data)) {
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
@@ -4436,8 +4442,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             break;
         }
 
-        // GP100: the fp16 kernel takes no bias, so a fused ADD would fall back to the int8 kernel (as upstream, don't fuse)
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL && ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;

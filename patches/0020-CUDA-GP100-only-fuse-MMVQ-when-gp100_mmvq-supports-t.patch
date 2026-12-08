@@ -1,0 +1,97 @@
+From d432c1163ace29a6a4c208a359521598c38b5d5e Mon Sep 17 00:00:00 2001
+From: qr0n <77075118+qr0n@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 03:02:44 +0000
+Subject: [PATCH] CUDA: GP100: only fuse MMVQ when gp100_mmvq supports the
+ fusion
+
+0019 closed the MUL_MAT + ADD fallback from 0007's open Pascal gate, but
+the same gate in ggml_cuda_should_fuse_mul_mat_vec_q still allowed other
+fusions that gp100_mmvq_supported rejects (falling back to int8
+mul_mat_vec_q): GEGLU (Gemma), mixed-quant gate/up, biased GLU, and
+scaled GLU/MUL_MAT.
+
+Gate GP100 fusion directly on ggml_cuda_gp100_mmvq_supported at the
+plain gate/up/GLU site (the only fusion gp100_mmvq implements) and drop
+the redundant partial type check and site-specific ADD check.
+
+Verified on Tesla P100-PCIE-16GB: test-backend-ops MUL_MAT_VEC_FUSION
+446/446 passed, nvprof confirms 0 fused int8 fallbacks across all 7
+GP100 quant types (plain SwiGLU stays fused on gp100_mmvq), sm_61
+compiles cleanly.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu   | 23 ++++++++++++++---------
+ ggml/src/ggml-cuda/mmvq-gp100.cuh |  5 -----
+ 2 files changed, 14 insertions(+), 14 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 228d47a9a..a95a3da03 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1785,7 +1785,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
+     return use_mul_mat_vec_f;
+ }
+ 
+-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
++static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor,
++                                                const ggml_tensor * dst_fused = nullptr,
++                                                const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
+     ggml_tensor *       src0 = tensor->src[0];
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;
+@@ -1799,8 +1801,12 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+ 
+     // fusion is not universally faster on Pascal
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+-    if (cc == GGML_CUDA_CC_PASCAL && tensor->op == GGML_OP_MUL_MAT && ggml_cuda_gp100_mmvq_fusable_type(src0->type)) {
+-        // GP100 has its own fp16 kernel that computes gate, up and the GLU in one pass (mmvq-gp100.cu)
++    if (cc == GGML_CUDA_CC_PASCAL) {
++        // GP100: only fuse when the fp16 MMVQ kernel handles this exact fusion (otherwise it falls back to int8)
++        if (tensor->op != GGML_OP_MUL_MAT || !dst_fused || !fusion ||
++            !ggml_cuda_gp100_mmvq_supported(cc, src0, src1, tensor->src[2], dst_fused, fusion)) {
++            return false;
++        }
+     } else if (cc <= GGML_CUDA_CC_PASCAL) {
+         return false;
+     }
+@@ -4279,11 +4285,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                 break;
+             }
+ 
+-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+-                ggml_cuda_mm_fusion_args_host fusion_data{};
+-                fusion_data.gate   = gate->src[0];
+-                fusion_data.glu_op = ggml_get_glu_op(glu);
++            ggml_cuda_mm_fusion_args_host fusion_data{};
++            fusion_data.gate   = gate->src[0];
++            fusion_data.glu_op = ggml_get_glu_op(glu);
+ 
++            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, glu, &fusion_data)) {
+                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                 fused_mul_mat_vec = true;
+                 fused_node_count  = 3;
+@@ -4436,8 +4442,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+             break;
+         }
+ 
+-        // GP100: the fp16 kernel takes no bias, so a fused ADD would fall back to the int8 kernel (as upstream, don't fuse)
+-        if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL && ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
++        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+             fused_mul_mat_vec = true;
+             fused_node_count  = 2;
+diff --git a/ggml/src/ggml-cuda/mmvq-gp100.cuh b/ggml/src/ggml-cuda/mmvq-gp100.cuh
+index 2f7e687ad..112ae58bd 100644
+--- a/ggml/src/ggml-cuda/mmvq-gp100.cuh
++++ b/ggml/src/ggml-cuda/mmvq-gp100.cuh
+@@ -21,8 +21,3 @@ bool ggml_cuda_gp100_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor *
+ bool ggml_cuda_gp100_gated_norm_supported(int64_t D, int64_t K);
+ void ggml_cuda_gp100_gated_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * z,
+                                 ggml_tensor * out, const ggml_tensor * key, float eps);
+-
+-// types with a GP100 kernel, so MMVQ gate/up/GLU fusion can be allowed on GP100 for them
+-static inline bool ggml_cuda_gp100_mmvq_fusable_type(const ggml_type type) {
+-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q3_K;
+-}
+-- 
+2.53.0
+

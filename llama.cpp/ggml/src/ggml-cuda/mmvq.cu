@@ -284,6 +284,9 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
         if (cc >= GGML_CUDA_CC_TURING) {
             return get_mmvq_mmid_max_batch_turing_plus(type);
         }
+        if (cc == GGML_CUDA_CC_PASCAL && type == GGML_TYPE_MXFP4) {
+            return MMVQ_MAX_BATCH_SIZE;
+        }
         return get_mmvq_mmid_max_batch_pascal_older(type);
     }
 
@@ -411,6 +414,8 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
     return MMVQ_MAX_BATCH_SIZE;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING
     return get_mmvq_mmid_max_batch_turing_plus(type);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    return type == GGML_TYPE_MXFP4 ? MMVQ_MAX_BATCH_SIZE : get_mmvq_mmid_max_batch_pascal_older(type);
 #else
     return get_mmvq_mmid_max_batch_pascal_older(type);
 #endif
@@ -1322,7 +1327,7 @@ void ggml_cuda_mul_mat_vec_q(
     float         *  dst_d =       (float         *)  dst->data;
 
     if (ggml_cuda_gp100_mmvq_supported(ggml_cuda_info().devices[ctx.device].cc, src0, src1, ids, dst, fusion)) {
-        ggml_cuda_gp100_mmvq(ctx, src0, src1, dst, fusion);
+        ggml_cuda_gp100_mmvq(ctx, src0, src1, ids, dst, fusion);
         return;
     }
 

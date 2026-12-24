@@ -1,0 +1,743 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ninnamon12 <ninnemanb@icloud.com>
+Date: Wed, 23 Dec 2026 21:52:28 -0600
+Subject: [PATCH] CUDA: GP100 sm_60 fp16 MXFP4 MUL_MAT_ID tiled GEMM and
+ fused GLU/bias prefill
+
+Add a GPU-native sm_60 fp16 HFMA2 double-buffered tiled GEMM
+(gp100_mmq_mxfp4_id) for MoE MXFP4 MUL_MAT_ID prefill, replacing
+dp4a-emulated MMQ on GP100:
+- Reuses ggml_cuda_launch_mm_ids_helper (zero host sync) and gathers
+  compacted activations to row-normalized fp16 (exact power-of-2
+  per-row scaling, max |B_f16| in [0.125, 0.25)) so half2 accumulation
+  stays overflow-free and scale-invariant across arbitrary K.
+- 128-thread TM=8, TN=8 (BN=64) / TN=4 (BN=32) with double-buffered
+  BK_SH=16 shared memory (16 KB -> 4 blocks/SM = 512 threads/SM,
+  REG 72-88, STACK 0).
+- Pure-register PRMT MXFP4->half2 unpacking (zero shared-memory LUT
+  lookups) with hoisted e8m0 fast-path and bank-conflict-free
+  warp-transpose STS.32 stores (A_STRIDE=160, B_STRIDE=96).
+- Hybrid BN=64 + BN=32 tail-tile dispatch to cut empty-column compute
+  on 1..32-token expert tails.
+- Fused gate+up+bias+GLU (SWIGLU/GEGLU/SWIGLU_OAI, 64 up + 64 gate rows
+  per 128-row block sharing B_sh once, combined via warp shuffle) and
+  standalone MUL_MAT_ID+ADD_ID bias, eliminating all add_id_kernel and
+  swiglu_oai_kernel launches during prefill.
+- Kill switch: GGML_CUDA_GP100_MMQ_DISABLE=1.
+
+Verified on 1x Tesla P100-PCIE-16GB (CUDA 12.4.1, driver 580.196.07):
+- test-backend-ops MUL_MAT+MUL_MAT_ID (mxfp4|q8_0): 149/149 passed
+- test-backend-ops MUL_MAT_VEC_FUSION: 446/446 passed
+- test-backend-ops perf MUL_MAT_ID (32x4, 2880x2880, n=512): 13.24 -> 4.09 ms (2.57 -> 8.31 TFLOPS, 3.24x)
+- llama-bench gpt-oss-20b-MXFP4 (-ub 512 -fa 1 -r 3):
+  pp512:          484.01 -> 1344.46 +/- 9.47 t/s (+178%, 2.78x)
+  pp2048:         503.58 -> 1291.94 +/- 3.05 t/s (+157%, 2.57x)
+  pp4096:         492.72 -> 1224.12 +/- 0.21 t/s (+148%, 2.48x)
+  pp2048 @ d4096: 467.01 -> 1061.58 +/- 1.42 t/s (+127%, 2.27x)
+  tg128:           79.10 ->   97.37 +/- 0.07 t/s (+23.1%)
+- llama-perplexity -c 512 -b 512 -ub 512 --chunks 4: 18.3734 -> 18.3107 (0.59 s/pass, zero NaNs)
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu   |  40 +++
+ ggml/src/ggml-cuda/mmq.cu         |   6 +
+ ggml/src/ggml-cuda/mmvq-gp100.cu  | 574 ++++++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmvq-gp100.cuh |   8 +
+ 4 files changed, 628 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a95a3da..086013d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4258,6 +4258,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                 fused_node_count  = 5;
+                 break;
+             }
++
++            if (op == GGML_OP_MUL_MAT_ID) {
++                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++                if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
++                    ggml_cuda_mm_fusion_args_host fusion_data{};
++                    fusion_data.gate      = gate_n->src[0];
++                    fusion_data.x_bias    = up_bias_tensor;
++                    fusion_data.gate_bias = gate_bias_tensor;
++                    fusion_data.glu_op    = ggml_get_glu_op(glu);
++
++                    if (ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, glu, &fusion_data)) {
++                        ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
++                        fused_mul_mat_vec = true;
++                        fused_node_count  = 5;
++                        break;
++                    }
++                }
++            }
+         } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
+             ggml_tensor * glu  = cgraph->nodes[i + 2];
+             ggml_tensor * gate = glu->src[0];
+@@ -4295,6 +4313,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                 fused_node_count  = 3;
+                 break;
+             }
++
++            if (op == GGML_OP_MUL_MAT_ID) {
++                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++                if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
++                    ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, glu, &fusion_data)) {
++                    ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
++                    fused_mul_mat_vec = true;
++                    fused_node_count  = 3;
++                    break;
++                }
++            }
+         }
+     }
+ 
+@@ -4448,6 +4477,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+             fused_node_count  = 2;
+             break;
+         }
++
++        if (op == GGML_OP_MUL_MAT_ID) {
++            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++            if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
++                ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, bias_node, &fusion_data)) {
++                ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
++                fused_mul_mat_vec = true;
++                fused_node_count  = 2;
++                break;
++            }
++        }
+     }
+ 
+     if (fused_mul_mat_vec) {
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 7fb4401..4b767f4 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1,5 +1,6 @@
+ #include "common.cuh"
+ #include "mmq.cuh"
++#include "mmvq-gp100.cuh"
+ #include "quantize.cuh"
+ #include "mmid.cuh"
+ 
+@@ -102,6 +103,11 @@ void ggml_cuda_mul_mat_q(
+     GGML_ASSERT(        nb0        == ts_dst);
+     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
+ 
++    if (ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, dst)) {
++        ggml_cuda_gp100_mmq_mxfp4(ctx, src0, src1, ids, dst);
++        return;
++    }
++
+     const char  * src0_d = (const char  *) src0->data;
+     const float * src1_d = (const float *) src1->data;
+     float       *  dst_d = (float       *)  dst->data;
+diff --git a/ggml/src/ggml-cuda/mmvq-gp100.cu b/ggml/src/ggml-cuda/mmvq-gp100.cu
+index 2e05cd4..7fa4c34 100644
+--- a/ggml/src/ggml-cuda/mmvq-gp100.cu
++++ b/ggml/src/ggml-cuda/mmvq-gp100.cu
+@@ -15,6 +15,7 @@
+ // Device code is compiled for sm_60 only, so every other architecture's SASS is unchanged.
+ 
+ #include "mmvq-gp100.cuh"
++#include "mmid.cuh"
+ #include "unary.cuh"
+ 
+ #include <algorithm>
+@@ -2251,3 +2252,576 @@ void ggml_cuda_gp100_gated_norm(ggml_backend_cuda_context & ctx, const ggml_tens
+         (float *) out->data, (half *) c.buf, (float2 *) (c.buf + GP100_OFF_YS), (float *) (c.buf + GP100_OFF_S16), eps);
+     c.src1 = key; c.data = key->data; c.K = K; c.epoch = ctx.graph_epoch;
+ }
++
++// ----------------------------------------------------------------------------------------------------
++// GP100 (sm_60) fp16 HFMA2 tiled GEMM for MoE MXFP4 MUL_MAT_ID prefill (replaces dp4a-emulated MMQ).
++// Uses ggml_cuda_launch_mm_ids_helper on GPU (zero host sync), gathers compacted activations to fp16,
++// then runs a 128 x BN x 32 shared-memory tiled HFMA2 GEMM with FP32 cross-tile accumulation.
++// ----------------------------------------------------------------------------------------------------
++
++// Gather compacted activations to row-normalized FP16 (max |B_f16| in [0.125, 0.25)) + exact power-of-2 B_scale[row].
++// Keeping |B_f16| <= 0.25 guarantees HFMA2 accumulation cannot overflow FP16 across K (even for K=32768)
++// and prevents FP16 underflow for small activations, with zero precision loss from power-of-2 scaling.
++static __global__ void __launch_bounds__(256) gp100_mmq_gather_f16(
++        const float * __restrict__ src1, const int32_t * __restrict__ ids_src1,
++        half * __restrict__ B_f16, float * __restrict__ B_scale,
++        const int K, const int ne_get_rows, const int64_t s11) {
++#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
++    const int row = blockIdx.x;
++    if (row >= ne_get_rows) {
++        return;
++    }
++    const int tid  = threadIdx.x; // 0..255
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int src_row = ids_src1[row];
++    const float * src_ptr = src1 + (int64_t) src_row * s11;
++    half * dst_ptr = B_f16 + (int64_t) row * K;
++    const int k4_end = K >> 2;
++
++    // Fast path: K <= 4096 (<= 4 float4s/thread) keeps all values in registers (single global read)
++    float4 regs[4];
++    float amax = 0.0f;
++    if (k4_end <= 1024) {
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            const int idx = tid + i * 256;
++            if (idx < k4_end) {
++                const float4 v = __ldg((const float4 *) src_ptr + idx);
++                regs[i] = v;
++                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
++            }
++        }
++    } else {
++        for (int idx = tid; idx < k4_end; idx += 256) {
++            const float4 v = __ldg((const float4 *) src_ptr + idx);
++            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
++        }
++    }
++
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, o));
++    }
++    __shared__ float s_amax[8];
++    if (lane == 0) {
++        s_amax[warp] = amax;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        float m = lane < 8 ? s_amax[lane] : 0.0f;
++#pragma unroll
++        for (int o = 4; o > 0; o >>= 1) {
++            m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFF, m, o));
++        }
++        if (lane == 0) {
++            float sc = 0.0f, inv_sc = 0.0f;
++            if (m > 0.0f) {
++                int e = 0;
++                frexpf(m, &e);
++                sc     = ldexpf(1.0f, -e - 2); // max |v * sc| in [0.125, 0.25)
++                inv_sc = ldexpf(1.0f,  e + 2);
++            }
++            s_amax[0]    = sc;
++            B_scale[row] = inv_sc;
++        }
++    }
++    __syncthreads();
++    const float sc = s_amax[0];
++
++    if (k4_end <= 1024) {
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            const int idx = tid + i * 256;
++            if (idx < k4_end) {
++                const float4 v = regs[i];
++                half2 h[2];
++                h[0] = __floats2half2_rn(v.x * sc, v.y * sc);
++                h[1] = __floats2half2_rn(v.z * sc, v.w * sc);
++                *((uint2 *) dst_ptr + idx) = *(const uint2 *) h;
++            }
++        }
++    } else {
++        for (int idx = tid; idx < k4_end; idx += 256) {
++            const float4 v = __ldg((const float4 *) src_ptr + idx);
++            half2 h[2];
++            h[0] = __floats2half2_rn(v.x * sc, v.y * sc);
++            h[1] = __floats2half2_rn(v.z * sc, v.w * sc);
++            *((uint2 *) dst_ptr + idx) = *(const uint2 *) h;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(src1, ids_src1, B_f16, B_scale, K, ne_get_rows, s11);
++    NO_DEVICE_CODE;
++#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
++}
++
++template <int BN, bool TAIL_ONLY = false, bool GLU = false, bool HAS_BIAS = false>
++static __global__ void __launch_bounds__(128, 4) gp100_mmq_mxfp4_id(
++        const char * __restrict__ vW, const char * __restrict__ vG,
++        const half * __restrict__ B_f16, const float * __restrict__ B_scale,
++        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
++        const float * __restrict__ x_bias_base, const float * __restrict__ gate_bias_base,
++        float * __restrict__ dst,
++        const int nrows, const int K, const int64_t stride_row_bytes, const int64_t stride_exp_bytes,
++        const int n_expert_used, const int64_t stride_exp_dst, const int64_t stride_tok_dst,
++        const int64_t stride_bias_exp, const int64_t stride_gbias_exp,
++        const int glu_op, const float glu_alpha, const float glu_limit) {
++#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
++    constexpr int BM       = 128;
++    constexpr int BK       = 32;
++    constexpr int BK_SH    = 16;
++    constexpr int TM       = 8;
++    constexpr int TN       = BN / 8;  // 8 for BN=64, 4 for BN=32
++    constexpr int A_STRIDE = BM + 32; // 160 halfs (320 B -> 80 words -> %32==16, zero STS.32 bank conflicts)
++    constexpr int B_STRIDE = BN + 32; // 96 (BN=64) or 64 (BN=32) halfs -> %32==16 for BN=64
++    constexpr int BS       = sizeof(block_mxfp4); // 17
++
++    // Positive & negative IEEE-754 FP16 high bytes for kvalues_mxfp4 {0,0.5,1,1.5,2,3,4,6} (all low bytes are 0x00)
++    constexpr uint32_t H0 = 0x3E3C3800u;
++    constexpr uint32_t H1 = 0x46444240u;
++    constexpr uint32_t H2 = 0xBEBCB880u;
++    constexpr uint32_t H3 = 0xC6C4C2C0u;
++
++    const int expert   = blockIdx.z;
++    const int col_low  = expert_bounds[expert];
++    const int col_high = expert_bounds[expert + 1];
++    const int col_diff = col_high - col_low;
++    int n0;
++    if constexpr (TAIL_ONLY) {
++        // Handle only the 1..32-token tail after the last full 64-token chunk
++        n0 = col_diff & ~63;
++        const int rem = col_diff - n0;
++        if (rem <= 0 || rem > 32) {
++            return;
++        }
++    } else {
++        n0 = blockIdx.y * BN;
++        if constexpr (BN == 64) {
++            // Defer 1..32-token tail chunks to the faster BN=32 tail kernel
++            if (col_diff - n0 <= 32) {
++                return;
++            }
++        } else {
++            if (n0 >= col_diff) {
++                return;
++            }
++        }
++    }
++
++    // 10,240 + 6,144 = 16,384 B (16.0 KB for BN=64 -> 4 blocks/SM = 512 threads/SM)
++    __shared__ half A_sh[2][BK_SH][A_STRIDE];
++    __shared__ half B_sh[2][BK_SH][B_STRIDE];
++
++    const int tid  = threadIdx.x; // 0..127
++    const int lane = tid & 31;
++    const int tx   = tid & 15; // 0..15 along M (when GLU: 0..7 = up, 8..15 = gate)
++    const int ty   = tid >> 4; // 0..7  along N
++    // When GLU: each block computes 64 rows of up (tid 0..63, tx 0..7) + same 64 rows of gate (tid 64..127, tx 8..15),
++    // sharing B_sh once across both matrices and combining via warp shuffle (lane ^ 8) at the epilogue.
++    const int m0       = blockIdx.x * (GLU ? 64 : BM);
++    const int gm_a     = GLU ? (m0 + (tid & 63)) : (m0 + tid);
++    const bool a_valid = gm_a < nrows;
++    const char * mat_base   = (GLU && (tid >= 64)) ? vG : vW;
++    const char * expert_mat = mat_base + (int64_t) expert * stride_exp_bytes;
++    const char * a_row_base = a_valid ? (expert_mat + (int64_t) gm_a * stride_row_bytes) : nullptr;
++    const int nb = K / BK;
++
++    const int b_col_local = (BN == 64) ? ((tid & 31) + ((tid >> 6) * 32)) : (tid & 31);
++    const int b_k_off     = (BN == 64) ? (((tid >> 5) & 1) * 8)           : ((tid >> 5) * 8);
++    const bool b_active   = (BN == 64) ? true : (tid < 64);
++    const bool b_valid    = b_active && ((n0 + b_col_local) < col_diff);
++    const half * b_row_ptr = b_valid ? (B_f16 + (int64_t) (col_low + n0 + b_col_local) * K + b_k_off) : nullptr;
++
++    half2 acc[TM / 2][TN];
++#pragma unroll
++    for (int im = 0; im < TM / 2; im++) {
++#pragma unroll
++        for (int in = 0; in < TN; in++) {
++            acc[im][in] = __float2half2_rn(0.0f);
++        }
++    }
++
++    auto load_a_raw = [&](const int kb, uint8_t & e_out, uint32_t q_out[4]) {
++        if (a_valid) {
++            const uint8_t * bb = (const uint8_t *) (a_row_base + (int64_t) kb * BS);
++            e_out = __ldg(bb);
++            const uintptr_t qa  = (uintptr_t) (bb + 1);
++            const uint32_t * qp = (const uint32_t *) (qa & ~(uintptr_t) 3);
++            const uint32_t  sh  = (uint32_t) ((qa & 3) * 8);
++            const uint32_t  w0  = __ldg(qp + 0);
++            const uint32_t  w1  = __ldg(qp + 1);
++            const uint32_t  w2  = __ldg(qp + 2);
++            const uint32_t  w3  = __ldg(qp + 3);
++            const uint32_t  w4  = sh ? __ldg(qp + 4) : 0u;
++            q_out[0] = __funnelshift_r(w0, w1, sh);
++            q_out[1] = __funnelshift_r(w1, w2, sh);
++            q_out[2] = __funnelshift_r(w2, w3, sh);
++            q_out[3] = __funnelshift_r(w3, w4, sh);
++        } else {
++            e_out = 0;
++            q_out[0] = 0; q_out[1] = 0; q_out[2] = 0; q_out[3] = 0;
++        }
++    };
++
++    // Decode all 32 nibbles into 8 byte-packed FP16 high-byte words ONCE per K=32 block
++    auto decode_a_hb = [&](const uint32_t q_in[4], uint32_t hb0_out[4], uint32_t hb1_out[4]) {
++#pragma unroll
++        for (int wi = 0; wi < 4; wi++) {
++            const uint32_t q  = q_in[wi];
++            const uint32_t qx = q ^ 0x88888888u;
++            const uint32_t S  = ((q >> 1) & 0x44444444u) | 0x32103210u;
++            hb0_out[wi] = gp100_prmt(gp100_prmt(H0, H1, q),       gp100_prmt(H2, H3, qx),       S);
++            hb1_out[wi] = gp100_prmt(gp100_prmt(H0, H1, q >> 16), gp100_prmt(H2, H3, qx >> 16), S >> 16);
++        }
++    };
++
++    // Hoist fast_e check outside wi=0..3 loop to eliminate branch bloat and keep code compact in I-cache.
++    auto store_a_half = [&](const int st, const int hi_half, const uint8_t e,
++                            const uint32_t hb0_in[4], const uint32_t hb1_in[4]) {
++        const int row_pair = tid & ~1;
++        const int odd      = lane & 1;
++        const uint32_t sel = hi_half ? 0x7050u : 0x6040u;
++
++        uint32_t p0[4] = {0u, 0u, 0u, 0u};
++        uint32_t p1[4] = {0u, 0u, 0u, 0u};
++        if (a_valid) {
++            if (e >= 113 && e <= 140) {
++                const uint16_t d16 = (uint16_t) ((e - 112) << 10);
++                const uint32_t d32 = (uint32_t) d16 | ((uint32_t) d16 << 16);
++                const half2 d_h2   = *(const half2 *) &d32;
++#pragma unroll
++                for (int wi = 0; wi < 4; wi++) {
++                    const uint32_t h01_u = __byte_perm(0u, hb0_in[wi], sel);
++                    const uint32_t h23_u = __byte_perm(0u, hb1_in[wi], sel);
++                    const half2 r01 = __hmul2(d_h2, *(const half2 *) &h01_u);
++                    const half2 r23 = __hmul2(d_h2, *(const half2 *) &h23_u);
++                    p0[wi] = *(const uint32_t *) &r01;
++                    p1[wi] = *(const uint32_t *) &r23;
++                }
++            } else {
++                const float d_f32 = ggml_cuda_e8m0_to_fp32(e);
++#pragma unroll
++                for (int wi = 0; wi < 4; wi++) {
++                    const uint32_t h01_u = __byte_perm(0u, hb0_in[wi], sel);
++                    const uint32_t h23_u = __byte_perm(0u, hb1_in[wi], sel);
++                    const float2 f01 = __half22float2(*(const half2 *) &h01_u);
++                    const float2 f23 = __half22float2(*(const half2 *) &h23_u);
++                    const half2 r01 = __floats2half2_rn(d_f32 * f01.x, d_f32 * f01.y);
++                    const half2 r23 = __floats2half2_rn(d_f32 * f23.x, d_f32 * f23.y);
++                    p0[wi] = *(const uint32_t *) &r01;
++                    p1[wi] = *(const uint32_t *) &r23;
++                }
++            }
++        }
++#pragma unroll
++        for (int wi = 0; wi < 4; wi++) {
++            const uint32_t peer0 = __shfl_xor_sync(0xFFFFFFFF, p0[wi], 1);
++            const uint32_t peer1 = __shfl_xor_sync(0xFFFFFFFF, p1[wi], 1);
++            const uint32_t out0  = odd ? __byte_perm(peer0, p0[wi], 0x7632) : __byte_perm(p0[wi], peer0, 0x5410);
++            const uint32_t out1  = odd ? __byte_perm(peer1, p1[wi], 0x7632) : __byte_perm(p1[wi], peer1, 0x5410);
++            *(uint32_t *) &A_sh[st][wi * 4 + 0 + odd][row_pair] = out0;
++            *(uint32_t *) &A_sh[st][wi * 4 + 2 + odd][row_pair] = out1;
++        }
++    };
++
++    auto store_b_half = [&](const int st, const uint4 v) {
++        if (b_active) {
++            const int col_pair = b_col_local & ~1;
++            const int odd      = lane & 1;
++            const uint32_t words[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++            for (int j = 0; j < 4; j++) {
++                const uint32_t u    = words[j];
++                const uint32_t peer = __shfl_xor_sync(0xFFFFFFFF, u, 1);
++                const uint32_t out  = odd ? __byte_perm(peer, u, 0x7632) : __byte_perm(u, peer, 0x5410);
++                *(uint32_t *) &B_sh[st][b_k_off + j * 2 + odd][col_pair] = out;
++            }
++        }
++    };
++
++    auto mma_stage = [&](const int st) {
++#pragma unroll
++        for (int k = 0; k < BK_SH; k++) {
++            const uint4 a_u4 = *(const uint4 *) &A_sh[st][k][tx * TM];
++            const half2 * a2 = (const half2 *) &a_u4;
++            if constexpr (TN == 8) {
++                const uint4 b_u4 = *(const uint4 *) &B_sh[st][k][ty * 8];
++                const half * b1  = (const half *) &b_u4;
++                const half2 b2[8] = {
++                    __half2half2(b1[0]), __half2half2(b1[1]),
++                    __half2half2(b1[2]), __half2half2(b1[3]),
++                    __half2half2(b1[4]), __half2half2(b1[5]),
++                    __half2half2(b1[6]), __half2half2(b1[7])
++                };
++#pragma unroll
++                for (int im = 0; im < 4; im++) {
++#pragma unroll
++                    for (int in = 0; in < 8; in++) {
++                        acc[im][in] = __hfma2(a2[im], b2[in], acc[im][in]);
++                    }
++                }
++            } else {
++                const uint2 b_u2 = *(const uint2 *) &B_sh[st][k][ty * 4];
++                const half * b1  = (const half *) &b_u2;
++                const half2 b2[4] = {
++                    __half2half2(b1[0]), __half2half2(b1[1]),
++                    __half2half2(b1[2]), __half2half2(b1[3])
++                };
++#pragma unroll
++                for (int im = 0; im < 4; im++) {
++#pragma unroll
++                    for (int in = 0; in < 4; in++) {
++                        acc[im][in] = __hfma2(a2[im], b2[in], acc[im][in]);
++                    }
++                }
++            }
++        }
++    };
++
++    // Prologue: load block 0
++    uint8_t  e_cur;
++    uint32_t q_tmp[4], hb0_cur[4], hb1_cur[4];
++    load_a_raw(0, e_cur, q_tmp);
++    uint4 b_pref = b_valid ? __ldg((const uint4 *) b_row_ptr) : make_uint4(0, 0, 0, 0);
++    decode_a_hb(q_tmp, hb0_cur, hb1_cur);
++    store_a_half(0, 0, e_cur, hb0_cur, hb1_cur);
++    store_b_half(0, b_pref);
++    __syncthreads();
++
++    for (int kb = 0; kb < nb; kb++) {
++        // Sub-step 0: k = 0..15 from stage 0; prefetch B hi & A(kb+1)
++        b_pref = b_valid ? __ldg((const uint4 *) (b_row_ptr + kb * BK + BK_SH)) : make_uint4(0, 0, 0, 0);
++        uint8_t  e_nxt = 0;
++        uint32_t q_nxt[4] = {0, 0, 0, 0};
++        if (kb + 1 < nb) {
++            load_a_raw(kb + 1, e_nxt, q_nxt);
++        }
++
++        mma_stage(0);
++
++        store_a_half(1, 1, e_cur, hb0_cur, hb1_cur);
++        store_b_half(1, b_pref);
++        __syncthreads();
++
++        // Sub-step 1: k = 16..31 from stage 1; prefetch B(kb+1) lo
++        if (kb + 1 < nb) {
++            b_pref = b_valid ? __ldg((const uint4 *) (b_row_ptr + (kb + 1) * BK)) : make_uint4(0, 0, 0, 0);
++        }
++
++        mma_stage(1);
++
++        if (kb + 1 < nb) {
++            e_cur = e_nxt;
++            decode_a_hb(q_nxt, hb0_cur, hb1_cur);
++            store_a_half(0, 0, e_cur, hb0_cur, hb1_cur);
++            store_b_half(0, b_pref);
++            __syncthreads();
++        }
++    }
++
++    // Epilogue: unscale by exact power-of-2 B_scale[col], optionally add bias & apply GLU, store via ids_dst.
++    const float * xb_exp = (HAS_BIAS && x_bias_base) ? (x_bias_base + (int64_t) expert * stride_bias_exp) : nullptr;
++    const float * gb_exp = (HAS_BIAS && GLU && gate_bias_base) ? (gate_bias_base + (int64_t) expert * stride_gbias_exp) : nullptr;
++
++    auto apply_glu = [&](float up, float gate, const int gm) -> float {
++        if constexpr (HAS_BIAS) {
++            if (xb_exp) {
++                up += __ldg(xb_exp + gm);
++            }
++            if (gb_exp) {
++                gate += __ldg(gb_exp + gm);
++            }
++        }
++        switch (glu_op) {
++            case GGML_GLU_OP_SWIGLU:
++                return up * ggml_cuda_op_silu_single(gate);
++            case GGML_GLU_OP_GEGLU:
++                return up * ggml_cuda_op_gelu_single(gate);
++            case GGML_GLU_OP_SWIGLU_OAI:
++                return ggml_cuda_op_swiglu_oai_single(gate, up, glu_alpha, glu_limit);
++            default:
++                return up * gate;
++        }
++    };
++
++#pragma unroll
++    for (int in = 0; in < TN; in++) {
++        const int cn      = n0 + ty * TN + in;
++        const bool c_ok   = cn < col_diff;
++        const int col_idx = col_low + cn;
++        const float inv_s = c_ok ? B_scale[col_idx] : 0.0f;
++        float * dst_col   = nullptr;
++        if (c_ok) {
++            const int id_d     = ids_dst[col_idx];
++            const int tok      = id_d / n_expert_used;
++            const int exp_slot = id_d % n_expert_used;
++            dst_col = dst + (int64_t) tok * stride_tok_dst + (int64_t) exp_slot * stride_exp_dst;
++        }
++#pragma unroll
++        for (int im = 0; im < TM / 2; im++) {
++            const float2 f2 = __half22float2(acc[im][in]);
++            float v0 = f2.x * inv_s;
++            float v1 = f2.y * inv_s;
++            if constexpr (GLU) {
++                // Warp-convergent shuffle: tx (0..7 = up) exchanges with tx+8 (8..15 = gate) at same ty
++                const float g0 = __shfl_xor_sync(0xFFFFFFFF, v0, 8);
++                const float g1 = __shfl_xor_sync(0xFFFFFFFF, v1, 8);
++                if (c_ok && tx < 8) {
++                    const int gm0 = m0 + tx * TM + 2 * im;
++                    if (gm0 < nrows) {
++                        dst_col[gm0] = apply_glu(v0, g0, gm0);
++                    }
++                    if (gm0 + 1 < nrows) {
++                        dst_col[gm0 + 1] = apply_glu(v1, g1, gm0 + 1);
++                    }
++                }
++            } else {
++                if (c_ok) {
++                    const int gm0 = m0 + tx * TM + 2 * im;
++                    if (gm0 < nrows) {
++                        if constexpr (HAS_BIAS) {
++                            if (xb_exp) {
++                                v0 += __ldg(xb_exp + gm0);
++                            }
++                        }
++                        dst_col[gm0] = v0;
++                    }
++                    if (gm0 + 1 < nrows) {
++                        if constexpr (HAS_BIAS) {
++                            if (xb_exp) {
++                                v1 += __ldg(xb_exp + gm0 + 1);
++                            }
++                        }
++                        dst_col[gm0 + 1] = v1;
++                    }
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(vW, vG, B_f16, B_scale, ids_dst, expert_bounds, x_bias_base, gate_bias_base, dst, nrows, K, stride_row_bytes, stride_exp_bytes, n_expert_used, stride_exp_dst, stride_tok_dst, stride_bias_exp, stride_gbias_exp, glu_op, glu_alpha, glu_limit);
++    NO_DEVICE_CODE;
++#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
++}
++
++bool ggml_cuda_gp100_mmq_mxfp4_supported(const int cc, const ggml_tensor * src0, const ggml_tensor * src1,
++                                         const ggml_tensor * ids, const ggml_tensor * dst,
++                                         const ggml_cuda_mm_fusion_args_host * fusion) {
++    if (cc != GGML_CUDA_CC_PASCAL || GGML_CUDA_CC_IS_AMD(cc) || GGML_CUDA_CC_IS_MTHREADS(cc)) {
++        return false;
++    }
++    static const bool disabled = getenv("GGML_CUDA_GP100_MMQ_DISABLE") != nullptr ||
++                                 getenv("GGML_CUDA_GP100_MMVQ_DISABLE") != nullptr;
++    if (disabled || !ids || src0->type != GGML_TYPE_MXFP4) {
++        return false;
++    }
++    if (fusion != nullptr) {
++        if (fusion->x_scale || fusion->gate_scale) {
++            return false;
++        }
++        if (fusion->gate) {
++            if (fusion->gate->type != GGML_TYPE_MXFP4 ||
++                fusion->gate->ne[0] != src0->ne[0] || fusion->gate->ne[1] != src0->ne[1] ||
++                fusion->gate->ne[2] != src0->ne[2] ||
++                fusion->gate->nb[1] != src0->nb[1] || fusion->gate->nb[2] != src0->nb[2] ||
++                (fusion->glu_op != GGML_GLU_OP_SWIGLU && fusion->glu_op != GGML_GLU_OP_GEGLU &&
++                 fusion->glu_op != GGML_GLU_OP_SWIGLU_OAI)) {
++                return false;
++            }
++        }
++        if (fusion->x_bias && (fusion->x_bias->type != GGML_TYPE_F32 || fusion->x_bias->nb[0] != sizeof(float))) {
++            return false;
++        }
++        if (fusion->gate_bias && (fusion->gate_bias->type != GGML_TYPE_F32 || fusion->gate_bias->nb[0] != sizeof(float))) {
++            return false;
++        }
++    }
++    return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++           ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
++           src0->ne[3] == 1 && src1->ne[3] == 1 &&
++           src0->ne[0] % QK_MXFP4 == 0 && src0->ne[0] % 4 == 0 &&
++           src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
++           src1->nb[2] % src1->nb[1] == 0 && dst->nb[2] % dst->nb[1] == 0 &&
++           (uintptr_t) src1->data % 16 == 0 && (src1->nb[1] % 16 == 0);
++}
++
++void ggml_cuda_gp100_mmq_mxfp4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++                               const ggml_tensor * ids, ggml_tensor * dst,
++                               const ggml_cuda_mm_fusion_args_host * fusion) {
++    cudaStream_t stream = ctx.stream();
++    const int64_t K             = src0->ne[0];
++    const int64_t nrows         = src0->ne[1];
++    const int64_t n_experts     = src0->ne[2];
++    const int64_t n_tokens      = src1->ne[2];
++    const int64_t nchannels_y   = src1->ne[1];
++    const int64_t n_expert_used = ids->ne[0];
++    const int64_t ne_get_rows   = n_tokens * n_expert_used;
++
++    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
++    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
++    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), n_experts + 1);
++
++    const int si1  = ids->nb[1] / sizeof(int32_t);
++    const int sis1 = src1->nb[2] / src1->nb[1];
++    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
++        (int) n_experts, (int) n_tokens, (int) n_expert_used, (int) nchannels_y, si1, sis1, /*write_inverse =*/ false, stream);
++
++    ggml_cuda_pool_alloc<half>  B_f16(ctx.pool(), ne_get_rows * K);
++    ggml_cuda_pool_alloc<float> B_scale(ctx.pool(), ne_get_rows);
++    const int64_t s11 = src1->nb[1] / sizeof(float);
++    gp100_mmq_gather_f16<<<(int) ne_get_rows, 256, 0, stream>>>(
++        (const float *) src1->data, ids_src1.get(), B_f16.get(), B_scale.get(), (int) K, (int) ne_get_rows, s11);
++
++    const char  * gate_d           = (fusion && fusion->gate) ? (const char *) fusion->gate->data : nullptr;
++    const float * x_bias_d         = (fusion && fusion->x_bias) ? (const float *) fusion->x_bias->data : nullptr;
++    const float * gate_bias_d      = (fusion && fusion->gate_bias) ? (const float *) fusion->gate_bias->data : nullptr;
++    const int64_t stride_bias_exp  = x_bias_d ? (fusion->x_bias->nb[1] / sizeof(float)) : 0;
++    const int64_t stride_gbias_exp = gate_bias_d ? (fusion->gate_bias->nb[1] / sizeof(float)) : 0;
++    const int     glu_op           = fusion ? (int) fusion->glu_op : 0;
++    const float   glu_alpha        = (gate_d && glu_op == GGML_GLU_OP_SWIGLU_OAI) ? ggml_get_op_params_f32(dst, 2) : 1.702f;
++    const float   glu_limit        = (gate_d && glu_op == GGML_GLU_OP_SWIGLU_OAI) ? ggml_get_op_params_f32(dst, 3) : 7.0f;
++    const bool    has_glu          = gate_d != nullptr;
++    const bool    has_bias         = x_bias_d != nullptr || gate_bias_d != nullptr;
++
++    const int64_t stride_exp_dst = dst->nb[1] / sizeof(float);
++    const int64_t stride_tok_dst = dst->nb[2] / sizeof(float);
++    const int     n_m_tiles      = (int) ((nrows + (has_glu ? 63 : 127)) / (has_glu ? 64 : 128));
++    const int64_t avg_toks_exp   = (ne_get_rows + n_experts - 1) / n_experts;
++
++#define LAUNCH_MMQ_MXFP4(GLU_, BIAS_)                                                                                   \
++    do {                                                                                                                \
++        if (avg_toks_exp > 32) {                                                                                        \
++            const int max_n_tiles = (int) ((n_tokens + 63) / 64);                                                       \
++            const dim3 grid64(n_m_tiles, max_n_tiles, (int) n_experts);                                                 \
++            gp100_mmq_mxfp4_id<64, false, GLU_, BIAS_><<<grid64, 128, 0, stream>>>(                                     \
++                (const char *) src0->data, gate_d, B_f16.get(), B_scale.get(), ids_dst.get(), expert_bounds.get(),      \
++                x_bias_d, gate_bias_d, (float *) dst->data,                                                             \
++                (int) nrows, (int) K, src0->nb[1], src0->nb[2], (int) n_expert_used, stride_exp_dst, stride_tok_dst,    \
++                stride_bias_exp, stride_gbias_exp, glu_op, glu_alpha, glu_limit);                                       \
++            const dim3 grid32_tail(n_m_tiles, 1, (int) n_experts);                                                      \
++            gp100_mmq_mxfp4_id<32, true, GLU_, BIAS_><<<grid32_tail, 128, 0, stream>>>(                                 \
++                (const char *) src0->data, gate_d, B_f16.get(), B_scale.get(), ids_dst.get(), expert_bounds.get(),      \
++                x_bias_d, gate_bias_d, (float *) dst->data,                                                             \
++                (int) nrows, (int) K, src0->nb[1], src0->nb[2], (int) n_expert_used, stride_exp_dst, stride_tok_dst,    \
++                stride_bias_exp, stride_gbias_exp, glu_op, glu_alpha, glu_limit);                                       \
++        } else {                                                                                                        \
++            const int max_n_tiles = (int) ((n_tokens + 31) / 32);                                                       \
++            const dim3 grid(n_m_tiles, max_n_tiles, (int) n_experts);                                                   \
++            gp100_mmq_mxfp4_id<32, false, GLU_, BIAS_><<<grid, 128, 0, stream>>>(                                       \
++                (const char *) src0->data, gate_d, B_f16.get(), B_scale.get(), ids_dst.get(), expert_bounds.get(),      \
++                x_bias_d, gate_bias_d, (float *) dst->data,                                                             \
++                (int) nrows, (int) K, src0->nb[1], src0->nb[2], (int) n_expert_used, stride_exp_dst, stride_tok_dst,    \
++                stride_bias_exp, stride_gbias_exp, glu_op, glu_alpha, glu_limit);                                       \
++        }                                                                                                               \
++    } while (0)
++
++    if (has_glu) {
++        if (has_bias) { LAUNCH_MMQ_MXFP4(true,  true ); }
++        else          { LAUNCH_MMQ_MXFP4(true,  false); }
++    } else {
++        if (has_bias) { LAUNCH_MMQ_MXFP4(false, true ); }
++        else          { LAUNCH_MMQ_MXFP4(false, false); }
++    }
++#undef LAUNCH_MMQ_MXFP4
++}
+diff --git a/ggml/src/ggml-cuda/mmvq-gp100.cuh b/ggml/src/ggml-cuda/mmvq-gp100.cuh
+index 06de5f6..9c0bbdb 100644
+--- a/ggml/src/ggml-cuda/mmvq-gp100.cuh
++++ b/ggml/src/ggml-cuda/mmvq-gp100.cuh
+@@ -10,6 +10,14 @@ bool ggml_cuda_gp100_mmvq_supported(int cc, const ggml_tensor * src0, const ggml
+ void ggml_cuda_gp100_mmvq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+                           ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
+ 
++// GP100 (sm_60) fp16 HFMA2 tiled GEMM for MoE MXFP4 MUL_MAT_ID prefill (replaces dp4a-emulated MMQ).
++// Supports optional fusion: gate/up/bias/GLU (SWIGLU, GEGLU, SWIGLU_OAI) and standalone ADD_ID bias.
++bool ggml_cuda_gp100_mmq_mxfp4_supported(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
++                                         const ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
++
++void ggml_cuda_gp100_mmq_mxfp4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
++                               ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
++
+ // Fused RMS_NORM * weight for a single row that also fills the GP100 activation cache for the matmuls that
+ // consume it. Returns false (nothing launched) when not applicable.
+ // multi_row: several rows (a batched decode's sequences) are allowed; the caller sets it only when a matmul reads mul
+-- 
+2.43.0

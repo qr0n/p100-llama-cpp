@@ -4258,6 +4258,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_node_count  = 5;
                 break;
             }
+
+            if (op == GGML_OP_MUL_MAT_ID) {
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
+                    ggml_cuda_mm_fusion_args_host fusion_data{};
+                    fusion_data.gate      = gate_n->src[0];
+                    fusion_data.x_bias    = up_bias_tensor;
+                    fusion_data.gate_bias = gate_bias_tensor;
+                    fusion_data.glu_op    = ggml_get_glu_op(glu);
+
+                    if (ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, glu, &fusion_data)) {
+                        ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                        fused_mul_mat_vec = true;
+                        fused_node_count  = 5;
+                        break;
+                    }
+                }
+            }
         } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
             ggml_tensor * gate = glu->src[0];
@@ -4294,6 +4312,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
+            }
+
+            if (op == GGML_OP_MUL_MAT_ID) {
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
+                    ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, glu, &fusion_data)) {
+                    ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
             }
         }
     }
@@ -4447,6 +4476,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;
+        }
+
+        if (op == GGML_OP_MUL_MAT_ID) {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
+                ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, bias_node, &fusion_data)) {
+                ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 2;
+                break;
+            }
         }
     }
 
